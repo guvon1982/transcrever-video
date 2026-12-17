@@ -9,7 +9,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from . import download, engine
+from . import download, engine, meeting, models, speakers
 from .media import file_dialog_types, is_audio
 from .progress import Progress, describe
 
@@ -28,6 +28,20 @@ EDITOR_HINT = (
     "Edite à vontade (Ctrl+Z desfaz, Ctrl+S salva). Para dividir ou juntar parágrafos, use "
     "Enter e Backspace. Ao salvar, o .txt e a legenda (.srt) são atualizados."
 )
+MEETING_HINT = (
+    "Reunião: troque “Falante 1”, “Falante 2”… pelos nomes na área abaixo. Para corrigir quem "
+    "falou num trecho, clique nele com o botão direito. Os arquivos são atualizados na hora."
+)
+MIN_PARTICIPANTS = 2
+MAX_PARTICIPANTS = 12
+NAMES_PER_ROW = 4
+# cores legíveis em fundo branco, uma por falante (repetem a partir do 7º)
+SPEAKER_COLORS = ("#1b5e9e", "#b04a00", "#2e7d32", "#8e24aa", "#00838f", "#b71c1c")
+CONSENT_TEXT = (
+    "Gravar e transcrever uma reunião pode exigir o consentimento de todos os participantes "
+    "(LGPD).\n\nO áudio e o texto ficam só no seu computador: nada é enviado para a internet "
+    "(só os modelos de voz são baixados, uma vez).\n\nContinuar?"
+)
 
 
 class App(ttk.Frame):
@@ -43,6 +57,17 @@ class App(ttk.Frame):
         self.failed = 0
         self.download_audio = download.download_audio  # os testes trocam por um falso
         self.download_folder = download.default_download_dir()
+        # Reunião (identificar quem fala); os testes trocam os três por falsos.
+        self.ensure_models = models.ensure_all
+        self.make_diarizer = meeting.SherpaDiarizer
+        self.transcribe_meeting = meeting.transcribe_meeting
+        self.meetings: dict[Path, meeting.MeetingResult] = {}  # arquivos que são reunião
+        self.speaker_names: dict[Path, dict[int, str]] = {}  # nomes dados pelo usuário
+        self.speaker_counts: dict[Path, int] = {}  # participantes informados
+        self.name_entries: dict[int, ttk.Entry] = {}
+        self.consent_given = False  # o aviso de consentimento aparece uma vez por sessão
+        self.meeting_cancelled = False
+        self.ran_meeting = False
         # Estado do editor: o texto de cada arquivo, onde salvar e o que ficou sem salvar.
         self.buffers: dict[Path, str] = {}
         self.results: dict[Path, engine.TranscriptionResult] = {}
@@ -118,7 +143,25 @@ class App(ttk.Frame):
         ttk.Label(options, text="Idioma do áudio:").grid(row=0, column=0, padx=(0, 8))
         self.language = ttk.Combobox(options, values=list(LANGUAGES), state="readonly", width=24)
         self.language.current(0)
-        self.language.grid(row=0, column=1)
+        self.language.grid(row=0, column=1, sticky="w")
+        # A variável é a fonte da verdade: o ttk relê o valor dela a cada configure(), então
+        # desmarcar só pelo estado do botão não dura.
+        self.meeting_var = tk.BooleanVar(value=False)
+        self.meeting_check = ttk.Checkbutton(
+            options,
+            text="Reunião com várias pessoas (identificar quem fala)",
+            variable=self.meeting_var,
+            command=self._on_meeting_toggle,
+        )
+        self.meeting_check.grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Label(options, text="Quantos participantes:").grid(
+            row=2, column=0, padx=(0, 8), pady=(4, 0), sticky="w"
+        )
+        self.speakers_spin = ttk.Spinbox(
+            options, from_=MIN_PARTICIPANTS, to=MAX_PARTICIPANTS, width=4, state="readonly"
+        )
+        self.speakers_spin.set(MIN_PARTICIPANTS)  # sem isso a caixa aparece em branco
+        self.speakers_spin.grid(row=2, column=1, pady=(4, 0), sticky="w")
 
         actions = ttk.Frame(self)
         actions.grid(row=4, column=0, sticky="w")
@@ -159,13 +202,22 @@ class App(ttk.Frame):
         text_scroll.grid(row=0, column=1, sticky="ns")
         self.text.configure(yscrollcommand=text_scroll.set)
         self.text.bind("<<Modified>>", self._on_modified)
+        self.text.bind("<Button-3>", self._on_right_click)
         self.root.bind("<Control-s>", lambda _event: self.save_current())
+        for number, color in enumerate(SPEAKER_COLORS):
+            self.text.tag_configure(f"spk{number}", foreground=color)
+        self.text.tag_configure("speaker_name", font=("Segoe UI", 11, "bold"))
 
         self.editor_note = ttk.Label(self, text=EDITOR_HINT, foreground="gray40", wraplength=760)
         self.editor_note.grid(row=12, column=0, sticky="w", pady=(4, 0))
 
+        # Só aparece quando a transcrição na tela é de uma reunião.
+        self.names_frame = ttk.LabelFrame(self, text="Nomes dos falantes", padding=6)
+        self.names_frame.grid(row=13, column=0, sticky="ew", pady=(8, 0))
+        self.names_frame.grid_remove()
+
         footer = ttk.Frame(self)
-        footer.grid(row=13, column=0, sticky="w", pady=(10, 0))
+        footer.grid(row=14, column=0, sticky="w", pady=(10, 0))
         self.copy_button = ttk.Button(footer, text="Copiar tudo", command=self.copy_all)
         self.copy_button.grid(row=0, column=0, padx=(0, 8))
         self.save_button = ttk.Button(footer, text="Salvar alterações", command=self.save_current)
@@ -226,6 +278,9 @@ class App(ttk.Frame):
         self.buffers.clear()
         self.results.clear()
         self.dirty.clear()
+        self.meetings.clear()
+        self.speaker_names.clear()
+        self.speaker_counts.clear()
         self._show(None)
         self._refresh_buttons()
 
@@ -236,12 +291,149 @@ class App(ttk.Frame):
         self.cancel_event.clear()
         self.saved = 0
         self.failed = 0
+        self.meeting_cancelled = False
         self.progress_bar["value"] = 0
         self.progress_label.configure(text="")
         language = LANGUAGES[self.language.get()]
-        self.worker = threading.Thread(target=self._run, args=(pending, language), daemon=True)
+        speakers_count = self._participants() if self.meeting_enabled else None
+        self.ran_meeting = speakers_count is not None
+        self.worker = threading.Thread(
+            target=self._run, args=(pending, language, speakers_count), daemon=True
+        )
         self.worker.start()
         self._refresh_buttons()
+
+    # ---- reunião: opções, nomes e correção de trechos ----
+
+    @property
+    def meeting_enabled(self) -> bool:
+        return self.meeting_var.get()
+
+    def _participants(self) -> int:
+        """Número de participantes do campo, sempre dentro dos limites."""
+        try:
+            number = int(self.speakers_spin.get())
+        except ValueError:
+            number = MIN_PARTICIPANTS
+        return min(max(number, MIN_PARTICIPANTS), MAX_PARTICIPANTS)
+
+    def _on_meeting_toggle(self) -> None:
+        """Ligou o modo reunião: mostra o aviso de consentimento (uma vez) antes de aceitar."""
+        if self.meeting_enabled and not self.consent_given:
+            if messagebox.askokcancel("Antes de usar em reunião", CONSENT_TEXT):
+                self.consent_given = True
+            else:
+                self.meeting_var.set(False)
+        self._refresh_buttons()
+
+    def _speaker_total(self, path: Path) -> int:
+        """Quantos falantes mostrar nos nomes e no menu: os informados ou os que apareceram."""
+        turns = self.meetings[path].turns
+        used = max((turn.speaker for turn in turns), default=0) + 1
+        return max(self.speaker_counts.get(path, 1), used)
+
+    def _turn_at(self, index: str) -> int | None:
+        """Número do trecho (turno) que está na posição `index` da caixa, se houver."""
+        for tag in self.text.tag_names(index):
+            if tag.startswith("turn"):
+                return int(tag[4:])
+        return None
+
+    def _on_right_click(self, event) -> None:
+        path = self.displayed
+        if path not in self.meetings:
+            return
+        turn = self._turn_at(f"@{event.x},{event.y}")
+        if turn is None:
+            return
+        names = self.speaker_names.get(path, {})
+        current = self.meetings[path].turns[turn].speaker
+        menu = tk.Menu(self, tearoff=False)
+        menu.add_command(label="Quem falou neste trecho?", state="disabled")
+        for number in range(self._speaker_total(path)):
+            mark = "✓ " if number == current else "    "
+            menu.add_command(
+                label=mark + speakers.speaker_name(names, number),
+                command=lambda number=number: self.reassign_turn(path, turn, number),
+            )
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def reassign_turn(self, path: Path, turn: int, speaker: int) -> None:
+        """Troca o falante de um trecho e regrava o .txt e o .srt."""
+        turns = speakers.reassign_turn(self.meetings[path].turns, turn, speaker)
+        self._save_meeting(path, turns, self.speaker_names.get(path, {}))
+
+    def apply_names(self) -> None:
+        """Usa os nomes digitados em todos os trechos e regrava o .txt e o .srt."""
+        path = self.displayed
+        if path not in self.meetings:
+            return
+        names = {
+            number: entry.get().strip()
+            for number, entry in self.name_entries.items()
+            if entry.get().strip()
+        }
+        self._save_meeting(path, self.meetings[path].turns, names)
+
+    def _save_meeting(self, path: Path, turns, names: dict[int, str]) -> None:
+        result = self.meetings[path]
+        try:
+            saved = meeting.save_meeting(result, turns, names)
+        except OSError as error:
+            messagebox.showerror("Não foi possível salvar", f"{result.txt_path}\n\n{error}")
+            return
+        self.meetings[path] = self.results[path] = saved
+        self.speaker_names[path] = names
+        self._remember_meeting_text(path)
+        if path == self.displayed:
+            top = self.text.yview()[0]
+            self._show(path)
+            self.text.yview_moveto(top)
+        self._flash(f"Salvo: {saved.txt_path.name} e {saved.srt_path.name} atualizados.")
+
+    def _remember_meeting_text(self, path: Path) -> None:
+        """Guarda o texto da reunião (para 'Copiar tudo') igual ao que está no .txt."""
+        names = self.speaker_names.get(path, {})
+        self.buffers[path] = speakers.render_txt(self.meetings[path].turns, names).rstrip("\n")
+
+    def _insert_meeting(self, path: Path) -> None:
+        """Escreve os trechos na caixa: nome do falante colorido e em negrito, depois a fala."""
+        names = self.speaker_names.get(path, {})
+        for number, turn in enumerate(self.meetings[path].turns):
+            if number:
+                self.text.insert("end", "\n\n")
+            tags = (f"turn{number}", f"spk{turn.speaker % len(SPEAKER_COLORS)}", "speaker_name")
+            self.text.insert("end", f"{speakers.speaker_name(names, turn.speaker)}: ", tags)
+            self.text.insert("end", turn.text, (f"turn{number}",))
+
+    def _refresh_names_panel(self) -> None:
+        """Mostra (ou esconde) um campo de nome para cada falante da reunião na tela."""
+        for child in self.names_frame.winfo_children():
+            child.destroy()
+        self.name_entries = {}
+        path = self.displayed
+        if path not in self.meetings:
+            self.names_frame.grid_remove()
+            return
+        self.names_frame.grid()
+        names = self.speaker_names.get(path, {})
+        total = self._speaker_total(path)
+        for number in range(total):
+            row, column = divmod(number, NAMES_PER_ROW)
+            cell = ttk.Frame(self.names_frame)
+            cell.grid(row=row, column=column, padx=(0, 12), pady=2, sticky="w")
+            ttk.Label(cell, text=f"Falante {number + 1}:").grid(row=0, column=0, padx=(0, 4))
+            entry = ttk.Entry(cell, width=14)
+            entry.insert(0, names.get(number, ""))
+            entry.grid(row=0, column=1)
+            entry.bind("<Return>", lambda _event: self.apply_names())
+            self.name_entries[number] = entry
+        ttk.Button(self.names_frame, text="Aplicar nomes", command=self.apply_names).grid(
+            row=(total - 1) // NAMES_PER_ROW + 1, column=0, columnspan=2, sticky="w", pady=(4, 0)
+        )
+
+    def _hint(self) -> str:
+        return MEETING_HINT if self.displayed in self.meetings else EDITOR_HINT
 
     def cancel(self) -> None:
         if self.is_running:
@@ -316,11 +508,16 @@ class App(ttk.Frame):
         self.displayed = path
         self.text.configure(state="normal")
         self.text.delete("1.0", "end")
-        if path is not None:
+        if path in self.meetings:
+            self._insert_meeting(path)
+        elif path is not None:
             self.text.insert("1.0", self.buffers.get(path, ""))
         self.text.edit_reset()  # o Ctrl+Z não pode "desfazer" a troca de arquivo
         self.text.edit_modified(False)
         self._update_editor_state()
+        self._refresh_names_panel()
+        if self._flash_job is None:
+            self.editor_note.configure(text=self._hint())
         self.listbox.selection_clear(0, "end")
         if path in self.files:
             index = self.files.index(path)
@@ -328,7 +525,12 @@ class App(ttk.Frame):
             self.listbox.see(index)
 
     def _update_editor_state(self) -> None:
-        editable = self.displayed in self.results and self.displayed != self.transcribing
+        # Reunião: o texto é só para ler; nomes e trechos mudam pelos controles próprios.
+        editable = (
+            self.displayed in self.results
+            and self.displayed != self.transcribing
+            and self.displayed not in self.meetings
+        )
         self.text.configure(state="normal" if editable else "disabled")
 
     def _append_live(self, piece: str) -> None:
@@ -360,7 +562,7 @@ class App(ttk.Frame):
 
     def _end_flash(self) -> None:
         self._flash_job = None
-        self.editor_note.configure(text=EDITOR_HINT)
+        self.editor_note.configure(text=self._hint())
 
     # ---- lista de arquivos e abas ----
 
@@ -454,6 +656,9 @@ class App(ttk.Frame):
         self.url_entry.configure(state=idle)
         self.link_button.configure(state=idle)
         self.language.configure(state="disabled" if running else "readonly")
+        self.meeting_check.configure(state="disabled" if running else "normal")
+        counting = self.meeting_enabled and not running
+        self.speakers_spin.configure(state="readonly" if counting else "disabled")
         has_pending = any(path not in self.results for path in self.files)
         self.start_button.configure(state="normal" if has_pending and not running else "disabled")
         self.cancel_button.configure(state="normal" if running else "disabled")
@@ -469,7 +674,10 @@ class App(ttk.Frame):
     def _post(self, kind: str, payload=None) -> None:
         self.messages.put((kind, payload))
 
-    def _run(self, files: list[Path], language: str | None) -> None:
+    def _run(
+        self, files: list[Path], language: str | None, participants: int | None = None
+    ) -> None:
+        """Transcreve a fila. Com `participants`, cada arquivo é tratado como reunião."""
         try:
             if self.loaded is None:
                 self._post(
@@ -478,26 +686,56 @@ class App(ttk.Frame):
                 )
                 self.loaded = engine.load_model()
             self._post("device", self.loaded.description)
+            diarizer = self._prepare_diarizer() if participants else None
             for number, path in enumerate(files, start=1):
                 if self.cancel_event.is_set():
                     break
                 self._post("file_start", (number, len(files), path))
                 try:
-                    result = engine.transcribe_file(
-                        self.loaded.model,
-                        path,
-                        language=language,
-                        on_progress=lambda progress: self._post("progress", progress),
-                        on_text=lambda text, path=path: self._post("text", (path, text)),
-                        cancel=self.cancel_event,
-                    )
+                    if participants:
+                        result = self.transcribe_meeting(
+                            self.loaded.model,
+                            path,
+                            num_speakers=participants,
+                            diarizer=diarizer,
+                            language=language,
+                            on_progress=lambda phase, fraction: self._post(
+                                "meeting_progress", (phase, fraction)
+                            ),
+                            on_text=lambda text, path=path: self._post("text", (path, text)),
+                            cancel=self.cancel_event,
+                        )
+                    else:
+                        result = engine.transcribe_file(
+                            self.loaded.model,
+                            path,
+                            language=language,
+                            on_progress=lambda progress: self._post("progress", progress),
+                            on_text=lambda text, path=path: self._post("text", (path, text)),
+                            cancel=self.cancel_event,
+                        )
                 except Exception as error:  # um arquivo ruim não derruba o resto da fila
                     self._post("file_error", (path, str(error)))
                     continue
-                self._post("file_done", (path, result))
+                if participants:
+                    self._post("meeting_done", (path, participants, result))
+                else:
+                    self._post("file_done", (path, result))
             self._post("finished")
+        except download.DownloadCancelled:
+            self._post("finished")  # cancelou enquanto baixava os modelos de voz
         except Exception as error:
             self._post("fatal", str(error))
+
+    def _prepare_diarizer(self):
+        """Baixa (se faltar) e confere os modelos de voz; devolve o identificador de falantes."""
+        self._post("status", "Preparando os modelos de voz… (na primeira vez baixa uns 35 MB)")
+        paths = self.ensure_models(
+            models.default_models_dir(),
+            on_progress=lambda spec, progress: self._post("model_progress", (spec, progress)),
+            cancel=self.cancel_event,
+        )
+        return self.make_diarizer(paths["segmentation"], paths["embedding"])
 
     def _run_download(self, url: str) -> None:
         self._post("dl_start")
@@ -550,6 +788,35 @@ class App(ttk.Frame):
             progress: Progress = payload
             self.progress_bar["value"] = progress.fraction * 100
             self.progress_label.configure(text=describe(progress))
+        elif kind == "model_progress":
+            spec, progress = payload
+            self.current_label.configure(text=f"Baixando o modelo de {spec.name}…")
+            self.progress_bar["value"] = progress.fraction * 100
+            self.progress_label.configure(text=download.describe_download(progress))
+        elif kind == "meeting_progress":
+            phase, fraction = payload
+            step = (
+                "Etapa 1 de 2: transcrevendo a fala"
+                if phase == meeting.PHASE_TRANSCRIBING
+                else "Etapa 2 de 2: identificando quem fala (leva alguns minutos)"
+            )
+            self.progress_bar["value"] = fraction * 100
+            self.progress_label.configure(text=f"{step} • {fraction * 100:.0f}%")
+        elif kind == "meeting_done":
+            path, count, result = payload
+            self.transcribing = None
+            if result.cancelled:  # cancelado: a reunião não grava nada, então continua pendente
+                self.meeting_cancelled = True
+                self.buffers.pop(path, None)
+            else:
+                self.saved += 1
+                self.results[path] = self.meetings[path] = result
+                self.speaker_names[path] = {}
+                self.speaker_counts[path] = count
+                self._remember_meeting_text(path)
+            if path == self.displayed:
+                self._show(path)  # troca o texto corrido pelo texto com os falantes
+            self._update_editor_state()
         elif kind == "file_done":
             path, result = payload
             if not result.cancelled:
@@ -613,7 +880,9 @@ class App(ttk.Frame):
 
     def _finish(self) -> None:
         cancelled = self.cancel_event.is_set()
-        if cancelled:
+        if cancelled and self.meeting_cancelled:
+            text = "Cancelado. A reunião cancelada não grava arquivos; é só transcrever de novo."
+        elif cancelled:
             text = "Cancelado. O que já foi transcrito ficou salvo ao lado do arquivo original."
         else:
             text = f"Pronto: {self.saved} arquivo(s) transcrito(s)."
@@ -625,17 +894,26 @@ class App(ttk.Frame):
         self._finish_job = self.after(50, self._refresh_buttons)
         # Aviso em janela: uma aula longa leva minutos e o usuário pode estar em outra janela.
         if cancelled:
+            detail = (
+                "Uma reunião cancelada não grava arquivos; é só transcrever de novo."
+                if self.meeting_cancelled
+                else "O que já foi transcrito ficou salvo ao lado do arquivo original."
+            )
             messagebox.showinfo(
-                "Transcrição cancelada",
-                "A transcrição foi cancelada.\n\n"
-                "O que já foi transcrito ficou salvo ao lado do arquivo original.",
+                "Transcrição cancelada", f"A transcrição foi cancelada.\n\n{detail}"
             )
         elif self.saved:  # se tudo falhou, as mensagens de erro já avisaram
             extra = f"\n{self.failed} arquivo(s) com erro." if self.failed else ""
+            if self.ran_meeting:
+                review = (
+                    "Troque “Falante 1”, “Falante 2”… pelos nomes na área abaixo do texto e, "
+                    "se um trecho estiver com a pessoa errada, clique nele com o botão direito. "
+                )
+            else:
+                review = "Revise o texto na tela: dá para editar, copiar e salvar. "
             messagebox.showinfo(
                 "Transcrição concluída",
-                f"Pronto! {self.saved} arquivo(s) transcrito(s).{extra}\n\n"
-                "Revise o texto na tela: dá para editar, copiar e salvar. "
+                f"Pronto! {self.saved} arquivo(s) transcrito(s).{extra}\n\n{review}"
                 "Os arquivos .txt e .srt já estão salvos ao lado do original "
                 "(botão “Abrir pasta desta transcrição”).",
             )

@@ -67,7 +67,13 @@ class SherpaDiarizer:
         on_progress: Callable[[float], None] | None = None,
         cancel: threading.Event | None = None,
     ) -> list[SpeakerSpan]:
-        import sherpa_onnx  # import tardio: só quem usa reunião paga o carregamento
+        try:
+            import sherpa_onnx  # import tardio: só quem usa reunião paga o carregamento
+        except ImportError as exc:
+            raise ModelError(
+                "O componente de identificação de falantes (sherpa-onnx) não está instalado. "
+                "Dê dois cliques em instalar.bat e abra o app de novo."
+            ) from exc
 
         config = sherpa_onnx.OfflineSpeakerDiarizationConfig(
             segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(

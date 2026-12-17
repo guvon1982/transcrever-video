@@ -12,6 +12,8 @@ from .paragraphs import ParagraphBuilder
 from .progress import Progress, ProgressTracker
 from .subtitles import srt_block
 
+REPLACE_ATTEMPTS = 6  # tentativas de trocar o arquivo gravado (ver save_text)
+REPLACE_WAIT = 0.25  # segundos entre elas
 DEFAULT_MODEL = "large-v3-turbo"
 
 # Opções do Whisper iguais para arquivo comum e reunião.
@@ -54,7 +56,18 @@ def save_text(path: Path, text: str) -> None:
     """Grava o texto editado sem deixar o arquivo pela metade se algo falhar no meio."""
     temp = path.with_name(path.name + ".tmp")
     temp.write_text(text if not text or text.endswith("\n") else text + "\n", encoding="utf-8")
-    temp.replace(path)
+    # No Windows, trocar um arquivo que outro programa está lendo (player que carrega a legenda,
+    # antivírus, indexador de busca) dá "Acesso negado" por um instante: tenta de novo antes de
+    # desistir, e não deixa o .tmp para trás se mesmo assim falhar.
+    for attempt in range(REPLACE_ATTEMPTS):
+        try:
+            temp.replace(path)
+            return
+        except PermissionError:
+            if attempt == REPLACE_ATTEMPTS - 1:
+                temp.unlink(missing_ok=True)
+                raise
+            time.sleep(REPLACE_WAIT)
 
 
 def save_edits(result: TranscriptionResult, text: str) -> TranscriptionResult:

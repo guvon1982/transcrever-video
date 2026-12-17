@@ -16,7 +16,15 @@ from transcrever_video.download import (
 )
 from transcrever_video.engine import LoadedModel, TranscriptionResult
 from transcrever_video.gui import App
+from transcrever_video.meeting import (
+    PHASE_DIARIZING,
+    PHASE_TRANSCRIBING,
+    MeetingResult,
+    save_meeting,
+)
+from transcrever_video.models import SEGMENTATION
 from transcrever_video.progress import Progress
+from transcrever_video.speakers import Turn
 
 
 @pytest.fixture(scope="session")
@@ -61,6 +69,7 @@ def app(tk_root):
     # Solta a variável do Tk ainda na thread principal: se ela fosse descartada por outra
     # thread (coleta de lixo), o Tk reclama "main thread is not in main loop".
     window.view_var = None
+    window.meeting_var = None
     window.destroy()  # cancela agendamentos e atalhos, para um teste não vazar para o seguinte
 
 
@@ -823,3 +832,312 @@ def test_cancelar_a_transcricao_avisa_que_o_feito_ficou_salvo(app, avisos):
     assert len(avisos) == 1
     assert avisos[0][0] == "Transcrição cancelada"
     assert "ficou salvo" in avisos[0][1]
+
+
+# ---- reunião (identificar quem fala) ----
+
+TURNS = (
+    Turn(0, 0.5, 3.0, "Bom dia, pessoal."),
+    Turn(1, 5.0, 8.0, "Oi, tudo bem?"),
+    Turn(0, 9.0, 12.0, "Vamos começar."),
+)
+TEXTO_REUNIAO = (
+    "Falante 1: Bom dia, pessoal.\n\nFalante 2: Oi, tudo bem?\n\nFalante 1: Vamos começar."
+)
+
+
+def meeting_result(tmp_path: Path, stem: str = "reuniao") -> MeetingResult:
+    vazio = MeetingResult(tmp_path / f"{stem}.txt", tmp_path / f"{stem}.srt", (), False, 1.0)
+    return save_meeting(vazio, TURNS, {})  # grava .txt e .srt de verdade
+
+
+def run_meeting(app: App, tmp_path: Path, name: str = "reuniao.mp4", count: int = 2) -> Path:
+    """Simula, sem thread, o que a thread de trabalho manda ao terminar uma reunião."""
+    media = tmp_path / name
+    media.write_bytes(b"x")
+    app.add_files([media])
+    app._handle("file_start", (1, 1, media))
+    app._handle("text", (media, "texto corrido, ainda sem falantes"))
+    app._handle("meeting_done", (media, count, meeting_result(tmp_path, media.stem)))
+    return media
+
+
+def liga_reuniao(app: App, monkeypatch, aceita: bool = True) -> list:
+    """Clica em 'Reunião com várias pessoas' e responde ao aviso de consentimento."""
+    perguntas: list = []
+    monkeypatch.setattr(gui.messagebox, "askokcancel", lambda *a: perguntas.append(a) or aceita)
+    app.meeting_check.invoke()
+    return perguntas
+
+
+def set_participants(app: App, value: str) -> None:
+    app.speakers_spin.configure(state="normal")
+    app.speakers_spin.delete(0, "end")
+    app.speakers_spin.insert(0, value)
+    app._refresh_buttons()
+
+
+def test_reuniao_comeca_desligada(app):
+    assert not app.meeting_enabled
+    assert state(app.speakers_spin) == "disabled"
+    assert app.speakers_spin.get() == "2"  # nunca uma caixa em branco
+
+
+def test_ligar_reuniao_mostra_o_aviso_de_consentimento_uma_vez(app, monkeypatch):
+    perguntas = liga_reuniao(app, monkeypatch)
+    assert len(perguntas) == 1
+    assert "consentimento" in perguntas[0][1] and "LGPD" in perguntas[0][1]
+    assert app.meeting_enabled
+    assert state(app.speakers_spin) == "readonly"
+    app.meeting_check.invoke()  # desliga
+    assert state(app.speakers_spin) == "disabled"
+    app.meeting_check.invoke()  # liga de novo: não pergunta outra vez
+    assert len(perguntas) == 1
+    assert app.meeting_enabled
+
+
+def test_recusar_o_consentimento_desliga_a_reuniao(app, monkeypatch):
+    liga_reuniao(app, monkeypatch, aceita=False)
+    assert not app.meeting_enabled
+    assert state(app.speakers_spin) == "disabled"
+    assert not app.consent_given
+
+
+def test_numero_de_participantes_fica_entre_2_e_12(app):
+    for escrito, esperado in (("3", 3), ("99", 12), ("0", 2), ("abc", 2), ("", 2)):
+        set_participants(app, escrito)
+        assert app._participants() == esperado
+
+
+def test_transcrever_reuniao_usa_o_motor_de_reuniao_com_o_numero_informado(
+    app, monkeypatch, tmp_path
+):
+    media = tmp_path / "reuniao.mp4"
+    media.write_bytes(b"x")
+    chamadas: dict = {}
+
+    def ensure_models(folder, *, on_progress, cancel):
+        chamadas["folder"] = folder
+        on_progress(SEGMENTATION, DownloadProgress(5, 10, None))
+        return {"segmentation": Path("seg.onnx"), "embedding": Path("emb.onnx")}
+
+    def fake_meeting(
+        model, path, *, num_speakers, diarizer, language, on_progress, on_text, cancel
+    ):
+        chamadas.update(num_speakers=num_speakers, diarizer=diarizer, language=language)
+        on_text("texto corrido")
+        on_progress(PHASE_TRANSCRIBING, 1.0)
+        on_progress(PHASE_DIARIZING, 1.0)
+        return meeting_result(tmp_path, path.stem)
+
+    def nao_deve_ser_chamado(*args, **kwargs):
+        raise AssertionError("o motor comum não deveria rodar numa reunião")
+
+    fake_engine(monkeypatch, tmp_path)
+    monkeypatch.setattr(gui.engine, "transcribe_file", nao_deve_ser_chamado)
+    app.ensure_models = ensure_models
+    app.make_diarizer = lambda seg, emb: ("diarizador", seg.name, emb.name)
+    app.transcribe_meeting = fake_meeting
+
+    liga_reuniao(app, monkeypatch)
+    set_participants(app, "3")
+    app.add_files([media])
+    app.start()
+    wait_for_worker(app)
+    drain(app)
+
+    assert chamadas["num_speakers"] == 3
+    assert chamadas["language"] == "pt"
+    assert chamadas["diarizer"] == ("diarizador", "seg.onnx", "emb.onnx")
+    assert chamadas["folder"].name == "models"
+    assert content(app) == TEXTO_REUNIAO
+    assert "Pronto: 1 arquivo" in app.current_label["text"]
+    assert media in app.meetings
+    assert app.editor_note["text"] == gui.MEETING_HINT
+
+
+def test_sem_marcar_reuniao_o_motor_comum_continua_sendo_usado(app, monkeypatch, tmp_path):
+    media = tmp_path / "aula.mp4"
+    media.write_bytes(b"x")
+    chamados: list = []
+    fake_engine(monkeypatch, tmp_path, calls=chamados)
+
+    def nao_deve_ser_chamado(*args, **kwargs):
+        raise AssertionError("não é reunião")
+
+    app.transcribe_meeting = nao_deve_ser_chamado
+    app.ensure_models = nao_deve_ser_chamado
+    app.add_files([media])
+    app.start()
+    wait_for_worker(app)
+    drain(app)
+    assert chamados == ["aula.mp4"]
+    assert media not in app.meetings
+
+
+def test_progresso_mostra_as_duas_etapas(app):
+    app._handle("meeting_progress", (PHASE_TRANSCRIBING, 0.4))
+    assert "Etapa 1 de 2" in app.progress_label["text"]
+    assert "40%" in app.progress_label["text"]
+    assert float(app.progress_bar["value"]) == 40.0
+    app._handle("meeting_progress", (PHASE_DIARIZING, 0.75))
+    assert "Etapa 2 de 2" in app.progress_label["text"]
+    assert float(app.progress_bar["value"]) == 75.0
+
+
+def test_baixar_modelos_de_voz_mostra_progresso(app):
+    app._handle("model_progress", (SEGMENTATION, DownloadProgress(5_000_000, 10_000_000, None)))
+    assert "segmentação" in app.current_label["text"]
+    assert float(app.progress_bar["value"]) == 50.0
+
+
+def test_reuniao_mostra_nomes_coloridos_e_so_leitura(app, tmp_path):
+    run_meeting(app, tmp_path)
+    assert content(app) == TEXTO_REUNIAO
+    assert state(app.text) == "disabled"  # nomes e trechos mudam pelos controles próprios
+    tags = app.text.tag_names("1.0")
+    assert "turn0" in tags and "spk0" in tags and "speaker_name" in tags
+    assert "spk1" in app.text.tag_names("3.0")
+    assert str(app.text.tag_cget("spk0", "foreground")) == gui.SPEAKER_COLORS[0]
+    assert app.buffers[next(iter(app.meetings))] == TEXTO_REUNIAO  # 'Copiar tudo' copia isto
+
+
+def test_dica_da_tela_muda_para_reuniao(app, tmp_path):
+    run_meeting(app, tmp_path)
+    assert app.editor_note["text"] == gui.MEETING_HINT
+
+
+def test_painel_de_nomes_so_aparece_para_reuniao(app, tmp_path):
+    comum = run_file(app, tmp_path, "aula.mp4", ["Linha um."])
+    assert app.names_frame.winfo_manager() == ""
+    reuniao = run_meeting(app, tmp_path)
+    assert app.names_frame.winfo_manager() == "grid"
+    assert sorted(app.name_entries) == [0, 1]
+    app._on_chip(comum)
+    assert app.names_frame.winfo_manager() == ""
+    assert app.editor_note["text"] == gui.EDITOR_HINT
+    app._on_chip(reuniao)
+    assert app.names_frame.winfo_manager() == "grid"
+
+
+def test_painel_de_nomes_tem_um_campo_por_participante_informado(app, tmp_path):
+    run_meeting(app, tmp_path, count=4)  # 4 informados, só 2 apareceram nos trechos
+    assert sorted(app.name_entries) == [0, 1, 2, 3]
+
+
+def test_renomear_falantes_atualiza_tela_txt_e_srt(app, tmp_path):
+    media = run_meeting(app, tmp_path)
+    app.name_entries[0].insert(0, "Bruno")
+    app.name_entries[1].insert(0, "  Paula ")
+    app.apply_names()
+
+    esperado = "Bruno: Bom dia, pessoal.\n\nPaula: Oi, tudo bem?\n\nBruno: Vamos começar."
+    assert content(app) == esperado
+    assert (tmp_path / "reuniao.txt").read_text(encoding="utf-8") == esperado + "\n"
+    srt = (tmp_path / "reuniao.srt").read_text(encoding="utf-8")
+    assert "Bruno: Bom dia, pessoal." in srt and "Paula: Oi, tudo bem?" in srt
+    assert "Falante" not in srt
+    assert app.speaker_names[media] == {0: "Bruno", 1: "Paula"}
+    assert app.buffers[media] == esperado
+    assert app.name_entries[0].get() == "Bruno"  # o painel é refeito com os nomes dados
+
+
+def test_nome_apagado_volta_para_falante_numero(app, tmp_path):
+    run_meeting(app, tmp_path)
+    app.name_entries[0].insert(0, "Bruno")
+    app.apply_names()
+    app.name_entries[0].delete(0, "end")
+    app.apply_names()
+    assert content(app).startswith("Falante 1: Bom dia")
+
+
+def test_corrigir_o_falante_de_um_trecho_junta_com_os_vizinhos_e_regrava(app, tmp_path):
+    media = run_meeting(app, tmp_path)
+    app.reassign_turn(media, 1, 0)  # o trecho do meio era do Falante 1
+    esperado = "Falante 1: Bom dia, pessoal. Oi, tudo bem? Vamos começar."
+    assert content(app) == esperado
+    assert (tmp_path / "reuniao.txt").read_text(encoding="utf-8") == esperado + "\n"
+    assert "Falante 2" not in (tmp_path / "reuniao.srt").read_text(encoding="utf-8")
+    assert len(app.meetings[media].turns) == 1
+
+
+def test_trocar_o_falante_para_outra_pessoa_mantem_os_trechos(app, tmp_path):
+    media = run_meeting(app, tmp_path, count=3)
+    app.reassign_turn(media, 2, 2)
+    assert content(app).endswith("Falante 3: Vamos começar.")
+    assert len(app.meetings[media].turns) == 3
+
+
+def test_o_trecho_sob_o_cursor_e_achado_pela_posicao(app, tmp_path):
+    run_meeting(app, tmp_path)
+    assert app._turn_at("1.0") == 0
+    assert app._turn_at("1.end") == 0 or app._turn_at("1.5") == 0
+    assert app._turn_at("3.2") == 1
+    assert app._turn_at("2.0") is None  # a linha em branco entre trechos
+
+
+def test_erro_ao_salvar_nomes_avisa_e_mantem_o_que_estava(app, tmp_path, monkeypatch):
+    media = run_meeting(app, tmp_path)
+    erros: list = []
+    monkeypatch.setattr(gui.messagebox, "showerror", lambda title, msg: erros.append(msg))
+
+    def falha(*args, **kwargs):
+        raise OSError("disco cheio")
+
+    monkeypatch.setattr(gui.meeting, "save_meeting", falha)
+    app.name_entries[0].insert(0, "Bruno")
+    app.apply_names()
+    assert len(erros) == 1 and "disco cheio" in erros[0]
+    assert content(app) == TEXTO_REUNIAO
+    assert app.speaker_names[media] == {}
+
+
+def test_cancelar_a_reuniao_nao_registra_resultado_e_continua_pendente(app, tmp_path, avisos):
+    media = tmp_path / "reuniao.mp4"
+    media.write_bytes(b"x")
+    app.add_files([media])
+    app._handle("file_start", (1, 1, media))
+    app._handle("text", (media, "texto corrido"))
+    app._handle("meeting_done", (media, 2, MeetingResult(media, media, (), True, 1.0)))
+    app.cancel_event.set()
+    app._finish()
+
+    assert media not in app.results and media not in app.meetings
+    assert app.listbox.get(0) == "reuniao.mp4"  # sem o ✓: dá para transcrever de novo
+    assert state(app.start_button) == "normal"
+    assert "não grava arquivos" in app.current_label["text"]
+    assert "não grava arquivos" in avisos[0][1]
+    assert content(app) == ""
+
+
+def test_fim_da_reuniao_explica_como_nomear_e_corrigir(app, tmp_path, avisos):
+    run_meeting(app, tmp_path)
+    app.saved, app.failed, app.ran_meeting = 1, 0, True
+    app._finish()
+    assert "Troque" in avisos[0][1] and "botão direito" in avisos[0][1]
+
+
+def test_durante_a_transcricao_a_opcao_de_reuniao_fica_travada(app, tmp_path):
+    liberar = threading.Event()
+
+    def devagar(url, folder, *, on_progress, cancel):
+        liberar.wait(timeout=30)
+        return DownloadedAudio(tmp_path / "a.m4a", "A")
+
+    app.download_audio = devagar
+    paste_link(app, "youtu.be/abc")  # qualquer trabalho em andamento trava as opções
+    try:
+        assert state(app.meeting_check) == "disabled"
+        assert state(app.speakers_spin) == "disabled"
+    finally:
+        liberar.set()
+        wait_for_worker(app)
+        drain(app)
+
+
+def test_limpar_a_lista_esquece_as_reunioes(app, tmp_path):
+    run_meeting(app, tmp_path)
+    app.clear_files()
+    assert not app.meetings and not app.speaker_names and not app.speaker_counts
+    assert app.names_frame.winfo_manager() == ""
+    assert content(app) == ""

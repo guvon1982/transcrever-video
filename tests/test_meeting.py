@@ -271,6 +271,13 @@ def test_sherpa_com_modelos_invalidos_da_erro_claro(monkeypatch, tmp_path):
         diarizer.diarize([0.0], 2)
 
 
+def test_sherpa_nao_instalado_manda_rodar_o_instalador(monkeypatch, tmp_path):
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", None)  # None faz o import falhar
+    diarizer = SherpaDiarizer(tmp_path / "seg.onnx", tmp_path / "emb.onnx")
+    with pytest.raises(ModelError, match="instalar.bat"):
+        diarizer.diarize([0.0], 2)
+
+
 # --- leitura de áudio (PyAV de verdade, com um .wav pequeno) ---
 
 

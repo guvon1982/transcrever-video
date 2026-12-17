@@ -1,8 +1,10 @@
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from transcrever_video import engine
 from transcrever_video.cues import Cue
 from transcrever_video.engine import output_paths, save_edits, save_text, transcribe_file
 
@@ -109,6 +111,42 @@ def test_save_text_substitui_o_arquivo_e_nao_deixa_temporario(tmp_path):
     save_text(alvo, "novo texto")
     assert alvo.read_text(encoding="utf-8") == "novo texto\n"
     assert [p.name for p in tmp_path.iterdir()] == ["aula.txt"]
+
+
+def _recusa_a_troca(monkeypatch, vezes):
+    """Faz Path.replace dar 'Acesso negado' as primeiras `vezes` chamadas (arquivo em uso)."""
+    original = type(Path()).replace
+    chamadas = []
+
+    def replace(self, alvo):
+        chamadas.append(1)
+        if len(chamadas) <= vezes:
+            raise PermissionError(5, "Access is denied")
+        return original(self, alvo)
+
+    monkeypatch.setattr(type(Path()), "replace", replace)
+    monkeypatch.setattr(engine.time, "sleep", lambda _s: None)
+    return chamadas
+
+
+def test_save_text_tenta_de_novo_quando_o_arquivo_esta_em_uso(tmp_path, monkeypatch):
+    alvo = tmp_path / "aula.srt"
+    alvo.write_text("antigo\n", encoding="utf-8")
+    chamadas = _recusa_a_troca(monkeypatch, vezes=2)
+    save_text(alvo, "novo")
+    assert len(chamadas) == 3
+    assert alvo.read_text(encoding="utf-8") == "novo\n"
+    assert [p.name for p in tmp_path.iterdir()] == ["aula.srt"]
+
+
+def test_save_text_desiste_sem_deixar_temporario_e_sem_perder_o_antigo(tmp_path, monkeypatch):
+    alvo = tmp_path / "aula.srt"
+    alvo.write_text("antigo\n", encoding="utf-8")
+    _recusa_a_troca(monkeypatch, vezes=999)
+    with pytest.raises(PermissionError):
+        save_text(alvo, "novo")
+    assert alvo.read_text(encoding="utf-8") == "antigo\n"
+    assert [p.name for p in tmp_path.iterdir()] == ["aula.srt"]
 
 
 def test_save_text_vazio_continua_vazio(tmp_path):

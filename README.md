@@ -22,6 +22,7 @@ Aplicativo simples para Windows que transcreve **vídeos e áudios** (aulas, pal
 - Ao salvar uma edição, atualizar o `.txt` **e** o `.srt`. A legenda acompanha o texto palavra por palavra: palavras editadas mantêm o horário, trechos apagados somem da legenda, e dividir ou juntar parágrafos não mexe nela.
 - Mostrar uma "aba" com ícone (▶ vídeo, ♪ áudio) para cada arquivo transcrito, para alternar entre as transcrições com um clique.
 - Funcionar com placa de vídeo NVIDIA de 4 GB, ou só com o processador (mais lento).
+- **Reuniões (Meet, Teams…):** marque "Reunião com várias pessoas" e diga quantos participantes havia. O texto sai com **quem falou o quê** (“Falante 1: …”), você troca os rótulos pelos nomes e corrige qualquer trecho com o botão direito. Funciona em um arquivo de reunião que você já tenha gravado (o app ainda não grava reuniões). A identificação roda no processador, offline, depois da transcrição: uma reunião de 1 hora leva cerca de 15 minutos a mais. Erra mais em falas muito curtas e quando duas pessoas falam ao mesmo tempo. Pode exigir o consentimento dos participantes (LGPD).
 
 ## Como funciona
 
@@ -38,7 +39,7 @@ Baixar vídeos pode ferir os termos de uso de alguns sites. Use só para conteú
 ## Privacidade
 
 - A transcrição é local: nada do que você transcreve sai do computador.
-- A internet só é usada para baixar o modelo (uma vez) e, se você colar um link, para baixar o áudio dele.
+- A internet só é usada para baixar o modelo (uma vez), para baixar os modelos de voz do modo reunião (uns 35 MB, uma vez, do GitHub, conferidos por checksum) e, se você colar um link, para baixar o áudio dele.
 - Este repositório **nunca** deve conter vídeos, áudios, transcrições ou modelos: o `.gitignore` bloqueia esses arquivos.
 
 ## Segurança
