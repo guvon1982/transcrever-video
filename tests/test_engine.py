@@ -139,10 +139,30 @@ def test_save_text_tenta_de_novo_quando_o_arquivo_esta_em_uso(tmp_path, monkeypa
     assert [p.name for p in tmp_path.iterdir()] == ["aula.srt"]
 
 
+def test_save_text_grava_mesmo_com_um_player_segurando_o_arquivo(tmp_path, monkeypatch):
+    # No Windows, um arquivo aberto para leitura (VLC com a legenda carregada) não pode ser
+    # trocado, mas pode ser reescrito. Aqui o leitor é de verdade, sem simular a recusa.
+    monkeypatch.setattr(engine.time, "sleep", lambda _s: None)
+    alvo = tmp_path / "aula.srt"
+    alvo.write_text("antigo, bem mais comprido que o novo\n", encoding="utf-8")
+    with alvo.open("rb"):
+        save_text(alvo, "novo")
+    assert alvo.read_text(encoding="utf-8") == "novo\n"
+    assert [p.name for p in tmp_path.iterdir()] == ["aula.srt"]
+
+
 def test_save_text_desiste_sem_deixar_temporario_e_sem_perder_o_antigo(tmp_path, monkeypatch):
     alvo = tmp_path / "aula.srt"
     alvo.write_text("antigo\n", encoding="utf-8")
     _recusa_a_troca(monkeypatch, vezes=999)
+    original = type(Path()).write_text
+
+    def write_text(self, *args, **kwargs):
+        if self.name == "aula.srt":  # nem escrever dentro dá (ex.: somente leitura)
+            raise PermissionError(13, "Permission denied")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(Path()), "write_text", write_text)
     with pytest.raises(PermissionError):
         save_text(alvo, "novo")
     assert alvo.read_text(encoding="utf-8") == "antigo\n"

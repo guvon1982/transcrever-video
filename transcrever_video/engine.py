@@ -55,19 +55,23 @@ def output_paths(media_path: Path, output_dir: Path | None = None) -> tuple[Path
 def save_text(path: Path, text: str) -> None:
     """Grava o texto editado sem deixar o arquivo pela metade se algo falhar no meio."""
     temp = path.with_name(path.name + ".tmp")
-    temp.write_text(text if not text or text.endswith("\n") else text + "\n", encoding="utf-8")
-    # No Windows, trocar um arquivo que outro programa está lendo (player que carrega a legenda,
-    # antivírus, indexador de busca) dá "Acesso negado" por um instante: tenta de novo antes de
-    # desistir, e não deixa o .tmp para trás se mesmo assim falhar.
-    for attempt in range(REPLACE_ATTEMPTS):
-        try:
-            temp.replace(path)
-            return
-        except PermissionError:
-            if attempt == REPLACE_ATTEMPTS - 1:
-                temp.unlink(missing_ok=True)
-                raise
-            time.sleep(REPLACE_WAIT)
+    content = text if not text or text.endswith("\n") else text + "\n"
+    temp.write_text(content, encoding="utf-8")
+    # No Windows, um arquivo que outro programa mantém aberto não pode ser trocado ("Acesso
+    # negado"). Antivírus e indexador soltam logo, então tenta de novo. Um player (o VLC carrega a
+    # legenda sozinho) segura o arquivo enquanto toca, mas deixa escrever dentro dele: aí grava
+    # direto, abrindo mão da troca atômica.
+    try:
+        for attempt in range(REPLACE_ATTEMPTS):
+            try:
+                temp.replace(path)
+                return
+            except PermissionError:
+                if attempt < REPLACE_ATTEMPTS - 1:
+                    time.sleep(REPLACE_WAIT)
+        path.write_text(content, encoding="utf-8")
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def save_edits(result: TranscriptionResult, text: str) -> TranscriptionResult:
