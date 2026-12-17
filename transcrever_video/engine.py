@@ -12,7 +12,15 @@ from .paragraphs import ParagraphBuilder
 from .progress import Progress, ProgressTracker
 from .subtitles import srt_block
 
+REPLACE_ATTEMPTS = 6  # tentativas de trocar o arquivo gravado (ver save_text)
+REPLACE_WAIT = 0.25  # segundos entre elas
 DEFAULT_MODEL = "large-v3-turbo"
+
+# Opções do Whisper iguais para arquivo comum e reunião.
+# condition_on_previous_text=False: sem isso, em áudios longos o modelo passa a imitar o
+# próprio texto anterior, começa a picotar (uma palavra por trecho), perde maiúsculas e
+# pontuação e chega a engolir frases. Medido num vídeo de 19,7 min: ver CLAUDE.md.
+WHISPER_OPTIONS = {"vad_filter": True, "beam_size": 5, "condition_on_previous_text": False}
 
 
 @dataclass(frozen=True)
@@ -47,8 +55,23 @@ def output_paths(media_path: Path, output_dir: Path | None = None) -> tuple[Path
 def save_text(path: Path, text: str) -> None:
     """Grava o texto editado sem deixar o arquivo pela metade se algo falhar no meio."""
     temp = path.with_name(path.name + ".tmp")
-    temp.write_text(text if not text or text.endswith("\n") else text + "\n", encoding="utf-8")
-    temp.replace(path)
+    content = text if not text or text.endswith("\n") else text + "\n"
+    temp.write_text(content, encoding="utf-8")
+    # No Windows, um arquivo que outro programa mantém aberto não pode ser trocado ("Acesso
+    # negado"). Antivírus e indexador soltam logo, então tenta de novo. Um player (o VLC carrega a
+    # legenda sozinho) segura o arquivo enquanto toca, mas deixa escrever dentro dele: aí grava
+    # direto, abrindo mão da troca atômica.
+    try:
+        for attempt in range(REPLACE_ATTEMPTS):
+            try:
+                temp.replace(path)
+                return
+            except PermissionError:
+                if attempt < REPLACE_ATTEMPTS - 1:
+                    time.sleep(REPLACE_WAIT)
+        path.write_text(content, encoding="utf-8")
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def save_edits(result: TranscriptionResult, text: str) -> TranscriptionResult:
@@ -116,16 +139,7 @@ def transcribe_file(
         raise FileNotFoundError(f"Arquivo não encontrado: {media}")
 
     start = clock()
-    # condition_on_previous_text=False: sem isso, em áudios longos o modelo passa a imitar o
-    # próprio texto anterior, começa a picotar (uma palavra por trecho), perde maiúsculas e
-    # pontuação e chega a engolir frases. Medido num vídeo de 19,7 min: ver CLAUDE.md.
-    segments, info = model.transcribe(
-        str(media),
-        language=language,
-        vad_filter=True,
-        beam_size=5,
-        condition_on_previous_text=False,
-    )
+    segments, info = model.transcribe(str(media), language=language, **WHISPER_OPTIONS)
     tracker = ProgressTracker(info.duration, clock)
     txt_path, srt_path = output_paths(media, output_dir)
     count = 0
