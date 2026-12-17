@@ -12,6 +12,7 @@ from tkinter import filedialog, messagebox, ttk
 from . import download, engine, meeting, models, speakers
 from .media import file_dialog_types, is_audio
 from .progress import Progress, describe
+from .taskbar import set_app_identity, set_window_icon
 
 LANGUAGES = {
     "Português": "pt",
@@ -929,7 +930,9 @@ def _enable_sharp_text() -> None:
 
 def main() -> None:
     _enable_sharp_text()
+    set_app_identity()
     root = tk.Tk()
+    set_window_icon(root)
     root.title("Transcrever Vídeo")
     root.geometry("860x800")
     root.minsize(700, 700)
